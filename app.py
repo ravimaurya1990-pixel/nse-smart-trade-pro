@@ -1,4 +1,4 @@
-import os, hmac, datetime as dt, statistics, math, re, json, urllib.request, urllib.parse, threading, time
+import decimal, os, hmac, datetime as dt, statistics, math, re, json, urllib.request, urllib.parse, threading, time
 from flask import Flask, request, jsonify, send_from_directory, Response
 app=Flask(__name__)
 IST=dt.timezone(dt.timedelta(hours=5,minutes=30))
@@ -58,18 +58,43 @@ def analyse(rows,source):
     risk=p-s if direction==1 else r-p if direction==-1 else 0
     levels=[round(p+direction*risk*i,2) for i in (1,2,3)]
     return dict(source=source,timestamp=t.isoformat(),age_minutes=round(age,1),status='Recent but unverified; delay possible' if fresh else 'Delayed / closed / stale — no entry',signal='BUY' if direction==1 else 'SELL' if direction==-1 else 'HOLD',close=round(p,2),support=round(s,2),resistance=round(r,2),ema9=round(e,2),ema21=round(f,2),rsi=round(rs,2),entry=round(p,2) if direction else None,stop=round(p-direction*risk,2) if direction else None,targets=[x if x>0 else None for x in levels] if direction else None)
+
+def contract(j):
+    segment=j.get('segment','Equity')
+    underlying=str(j.get('symbol','')).strip().upper()
+    symbol(underlying)
+    if segment not in ('Equity','Futures','Options'):raise ValueError('Invalid segment')
+    if segment=='Equity':return underlying
+    expiry=dt.date.fromisoformat(j.get('expiry',''))
+    if expiry<dt.datetime.now(IST).date():raise ValueError('Expired contract')
+    if segment=='Futures':return f'{underlying} {expiry} FUT'
+    strike=decimal.Decimal(str(j.get('strike','')))
+    if not strike.is_finite() or strike<=0 or strike>10000000:raise ValueError('Invalid strike')
+    side=j.get('side')
+    if side not in ('CE','PE'):raise ValueError('Select CE or PE')
+    return f'{underlying} {expiry} {strike} {side}'
+@app.get('/chain')
+def chain():
+    try:
+        label=contract(dict(request.args,segment='Futures'))
+        return jsonify(contract=label,source='Unavailable: no supported free NSE derivatives feed',timestamp=None,rows=[],pcr=None,call_oi=None,put_oi=None),503
+    except Exception:return jsonify(error='Enter valid underlying and expiry.'),400
+
 @app.get('/analyse')
 def automatic():
-    try:return jsonify(analyse(candles(symbol(request.args.get('symbol',''))),'Yahoo Finance unofficial free feed; not verified NSE live data'))
+    try:
+        label=contract(request.args)
+        if request.args.get('segment','Equity')!='Equity':return jsonify(error='Automatic contract premiums unavailable. Enter actual contract OHLC in manual fallback; underlying prices are not substituted.',contract=label),503
+        result=analyse(candles(symbol(label)),'Yahoo Finance unofficial free feed; not verified NSE live data'); result['contract']=label; return jsonify(result)
     except Exception:return jsonify(error='Automatic data unavailable or insufficient. Try manual fallback. No live signal.'),503
 @app.post('/manual')
 def manual():
     try:
-        j=request.get_json(); t=dt.datetime.fromisoformat(j['stamp']).replace(tzinfo=IST)
+        j=request.get_json(); label=contract(j); t=dt.datetime.fromisoformat(j['stamp']).replace(tzinfo=IST)
         if t>dt.datetime.now(IST) or t.minute%5 or t.second or not dt.time(9,20)<=t.time()<=dt.time(15,30):raise ValueError()
         raw=[list(map(float,x.split(','))) for x in j['data'].strip().splitlines()]
         if not 22<=len(raw)<=75 or t-dt.timedelta(minutes=5*(len(raw)-1))<t.replace(hour=9,minute=20):raise ValueError()
-        return jsonify(analyse([(t-dt.timedelta(minutes=5*(len(raw)-1-i)),*v) for i,v in enumerate(raw)],'Manual user-entered data; unverified'))
+        result=analyse([(t-dt.timedelta(minutes=5*(len(raw)-1-i)),*v) for i,v in enumerate(raw)],'Manual user-entered contract data; unverified'); result['contract']=label; return jsonify(result)
     except Exception:return jsonify(error='Enter 22–75 valid consecutive same-session OHLC rows and completed candle end time in IST.'),400
 @app.get('/')
 def home():return send_from_directory(os.path.dirname(os.path.abspath(__file__)),'index.html')
