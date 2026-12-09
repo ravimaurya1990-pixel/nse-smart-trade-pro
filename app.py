@@ -1,4 +1,4 @@
-import csv, io, decimal, os, hmac, datetime as dt, statistics, math, re, json, urllib.request, urllib.parse, threading, time
+import zipfile, csv, io, decimal, os, hmac, datetime as dt, statistics, math, re, json, urllib.request, urllib.parse, threading, time
 from flask import Flask, request, jsonify, send_from_directory, Response
 app=Flask(__name__)
 IST=dt.timezone(dt.timedelta(hours=5,minutes=30))
@@ -95,6 +95,58 @@ def contracts():
         rows=[{'expiry':r['expiry'],'strike':r['strike'],'side':r['instrument_type'],'symbol':r['tradingsymbol']} for r in records if r.get('name')==q and r.get('expiry','')>=today and r.get('instrument_type') in (('CE','PE') if segment=='Options' else ('FUT',))]
         return jsonify(rows=rows,source='Kite instrument directory; contract metadata only, not live prices',retrieved=dt.datetime.now(IST).isoformat())
     except Exception:return jsonify(error='Contract directory unavailable. Enter listed expiry and strike manually from Kite.'),503
+
+@app.get('/daily-report')
+def daily_report():
+    try:
+        q=request.args.get('symbol','').strip().upper()
+        symbol(q)
+        q={'NIFTY 50':'NIFTY','BANK NIFTY':'BANKNIFTY','NIFTY BANK':'BANKNIFTY'}.get(q,q.removesuffix('.NS'))
+        expiry=dt.date.fromisoformat(request.args.get('expiry','')).isoformat()
+        day=dt.date.fromisoformat(request.args.get('date',''))
+        today=dt.datetime.now(IST).date()
+        if day>today or day<today-dt.timedelta(days=90):raise ValueError()
+        key='report:'+day.isoformat()
+        with lock: cached=cache.get(key)
+        if cached and time.monotonic()-cached[0]<1800:
+            records=cached[1]
+        else:
+            name='BhavCopy_NSE_FO_0_0_0_'+day.strftime('%Y%m%d')+'_F_0000.csv'
+            url='https://nsearchives.nseindia.com/content/fo/'+name+'.zip'
+            req=urllib.request.Request(url,headers={'User-Agent':'NSE Personal Scanner'})
+            with urllib.request.urlopen(req,timeout=15) as f: raw=f.read(20000001)
+            if len(raw)>20000000:raise ValueError()
+            with zipfile.ZipFile(io.BytesIO(raw)) as z:
+                members=[x for x in z.infolist() if x.filename.lower().endswith('.csv')]
+                if len(members)!=1 or members[0].file_size>60000000:raise ValueError()
+                with z.open(members[0]) as stream:
+                    records=list(csv.DictReader(io.TextIOWrapper(stream,encoding='utf-8-sig')))
+            with lock:
+                if len(cache)>=20:cache.clear()
+                cache[key]=(time.monotonic(),records)
+        sums={'CE':0,'PE':0}; volumes={'CE':0,'PE':0}; seen=set(); counts={'CE':0,'PE':0}
+        for r in records:
+            if r.get('TckrSymb')!=q or r.get('XpryDt')!=expiry or r.get('OptnTp') not in sums:continue
+            side=r['OptnTp']; strike=decimal.Decimal(r['StrkPric'])
+            k=(side,strike)
+            if r['TradDt']!=day.isoformat() or k in seen or not strike.is_finite() or strike<=0:raise ValueError()
+            oi=int(r['OpnIntrst']); vol=int(r['TtlTradgVol'])
+            if min(oi,vol)<0:raise ValueError()
+            seen.add(k); counts[side]+=1; sums[side]+=oi; volumes[side]+=vol
+        if not all(counts.values()):raise ValueError()
+        return jsonify(source='NSE public F&O UDiFF bhavcopy; end-of-day, not live',date=day.isoformat(),expiry=expiry,symbol=q,call_oi=sums['CE'],put_oi=sums['PE'],call_volume=volumes['CE'],put_volume=volumes['PE'],pcr=round(sums['PE']/sums['CE'],3) if sums['CE'] else None,counts=counts,retrieved=dt.datetime.now(IST).isoformat())
+    except Exception:return jsonify(error='NSE report unavailable, blocked, unsupported or no matching contracts. Select a published trading date or import the official CSV manually.'),503
+
+@app.get('/sentiment')
+def sentiment():
+    try:
+        q=request.args.get('symbol','NIFTY 50')
+        rows=candles(symbol(q))
+        d=analyse(rows,'Yahoo Finance unofficial underlying candles; not exchange-verified')
+        recent=d['status'].startswith('Recent')
+        d['sentiment']='UNAVAILABLE — stale or closed' if not recent else 'BULLISH' if d['ema9']>d['ema21'] and d['rsi']>55 else 'BEARISH' if d['ema9']<d['ema21'] and d['rsi']<45 else 'MIXED / SIDEWAYS'
+        return jsonify(d)
+    except Exception:return jsonify(error='Underlying sentiment unavailable.'),503
 
 @app.get('/chain')
 def chain():
