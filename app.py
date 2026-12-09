@@ -1,4 +1,4 @@
-import decimal, os, hmac, datetime as dt, statistics, math, re, json, urllib.request, urllib.parse, threading, time
+import csv, io, decimal, os, hmac, datetime as dt, statistics, math, re, json, urllib.request, urllib.parse, threading, time
 from flask import Flask, request, jsonify, send_from_directory, Response
 app=Flask(__name__)
 IST=dt.timezone(dt.timedelta(hours=5,minutes=30))
@@ -73,6 +73,29 @@ def contract(j):
     side=j.get('side')
     if side not in ('CE','PE'):raise ValueError('Select CE or PE')
     return f'{underlying} {expiry} {strike} {side}'
+@app.get('/contracts')
+def contracts():
+    try:
+        q=request.args.get('symbol','').strip().upper()
+        symbol(q)
+        q={'NIFTY 50':'NIFTY','BANK NIFTY':'BANKNIFTY','NIFTY BANK':'BANKNIFTY'}.get(q,q.removesuffix('.NS'))
+        segment=request.args.get('segment')
+        if segment not in ('Options','Futures'):raise ValueError()
+        with lock:
+            cached=cache.get('__nfo__')
+        if cached and time.monotonic()-cached[0]<3600:
+            records=cached[1]
+        else:
+            req=urllib.request.Request('https://api.kite.trade/instruments/NFO',headers={'User-Agent':'NSE Personal Scanner','X-Kite-Version':'3'})
+            with urllib.request.urlopen(req,timeout=20) as f:
+                records=list(csv.DictReader(io.StringIO(f.read(25000000).decode('utf-8-sig'))))
+            if not records or 'instrument_type' not in records[0]:raise ValueError()
+            with lock:cache['__nfo__']=(time.monotonic(),records)
+        today=dt.datetime.now(IST).date().isoformat()
+        rows=[{'expiry':r['expiry'],'strike':r['strike'],'side':r['instrument_type'],'symbol':r['tradingsymbol']} for r in records if r.get('name')==q and r.get('expiry','')>=today and r.get('instrument_type') in (('CE','PE') if segment=='Options' else ('FUT',))]
+        return jsonify(rows=rows,source='Kite instrument directory; contract metadata only, not live prices',retrieved=dt.datetime.now(IST).isoformat())
+    except Exception:return jsonify(error='Contract directory unavailable. Enter listed expiry and strike manually from Kite.'),503
+
 @app.get('/chain')
 def chain():
     try:
