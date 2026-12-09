@@ -1,17 +1,41 @@
 import zipfile, csv, io, decimal, os, hmac, datetime as dt, statistics, math, re, json, urllib.request, urllib.parse, threading, time
-from flask import Flask, request, jsonify, send_from_directory, Response
+from flask import Flask, request, jsonify, send_from_directory, Response, session, redirect
 app=Flask(__name__)
+import hashlib, secrets
+app.secret_key=hmac.new(os.environ.get('APP_PASSWORD','').encode(),b'NSE session v1',hashlib.sha256).digest() if os.environ.get('APP_PASSWORD') else secrets.token_bytes(32)
+app.config.update(SESSION_COOKIE_SECURE=True, SESSION_COOKIE_HTTPONLY=True, SESSION_COOKIE_SAMESITE='Strict', PERMANENT_SESSION_LIFETIME=dt.timedelta(hours=8))
 IST=dt.timezone(dt.timedelta(hours=5,minutes=30))
 cache={}
 lock=threading.Lock()
 @app.before_request
 def protect():
-    password=os.environ.get('APP_PASSWORD','')
-    if not password:
+    if not os.environ.get('APP_PASSWORD'):
         return Response('Configure APP_PASSWORD in Render Environment first.',503)
-    a=request.authorization
-    if not a or not hmac.compare_digest((a.username or '').encode(),b'ravi') or not hmac.compare_digest((a.password or '').encode(),password.encode()):
-        return Response('Authentication required',401,{'WWW-Authenticate':'Basic realm="NSE Personal"'})
+    if request.endpoint=='login':return
+    if session.get('user')!='ravi':
+        if request.path=='/':return redirect('/login')
+        return jsonify(error='Please log in again.'),401
+
+@app.route('/login',methods=['GET','POST'])
+def login():
+    error=''
+    if request.method=='POST':
+        if not session.get('csrf') or not hmac.compare_digest(request.form.get('csrf',''),session['csrf']):
+            return Response('Invalid login request. Reload login page.',400)
+        if hmac.compare_digest(request.form.get('username','').encode(),b'ravi') and hmac.compare_digest(request.form.get('password','').encode(),os.environ['APP_PASSWORD'].encode()):
+            session.clear()
+            session['user']='ravi'
+            session.permanent=True
+            return redirect('/')
+        error='Invalid username or password.'
+    session['csrf']=secrets.token_hex(32)
+    return Response('<!doctype html><html><meta name="viewport" content="width=device-width,initial-scale=1"><title>NSE Smart Trade Pro Login</title><body style="background:#0b1220;color:white;font:18px system-ui;max-width:400px;margin:60px auto;padding:20px"><h1>NSE Smart Trade Pro</h1><h2>Sign in</h2><form method="post"><input type="hidden" name="csrf" value="'+session['csrf']+'"><label>Username<br><input style="width:95%;padding:12px;margin:10px 0" name="username" autocomplete="username" required></label><br><label>Password<br><input style="width:95%;padding:12px;margin:10px 0" type="password" name="password" autocomplete="current-password" required></label><br><button style="padding:12px;width:100%;background:#2563eb;color:white" type="submit">Login</button></form><p>'+error+'</p></body></html>',mimetype='text/html')
+
+@app.post('/logout')
+def logout():
+    session.clear()
+    return redirect('/login',code=303)
+
 @app.after_request
 def headers(r):
     r.headers['Cache-Control']='no-store'
