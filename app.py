@@ -168,7 +168,8 @@ def sentiment():
         rows=candles(symbol(q))
         d=analyse(rows,'Yahoo Finance unofficial underlying candles; not exchange-verified')
         recent=d['status'].startswith('Recent')
-        d['sentiment']='UNAVAILABLE — stale or closed' if not recent else 'BULLISH' if d['ema9']>d['ema21'] and d['rsi']>55 else 'BEARISH' if d['ema9']<d['ema21'] and d['rsi']<45 else 'MIXED / SIDEWAYS'
+        d['sentiment']='BULLISH' if d['ema9']>d['ema21'] and d['rsi']>55 else 'BEARISH' if d['ema9']<d['ema21'] and d['rsi']<45 else 'MIXED / SIDEWAYS'
+        d['sentiment_scope']='Recent session' if recent else 'Historical candle only — not a current signal'
         return jsonify(d)
     except Exception:return jsonify(error='Underlying sentiment unavailable.'),503
 
