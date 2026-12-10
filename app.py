@@ -1,4 +1,4 @@
-import zipfile, csv, io, decimal, os, hmac, datetime as dt, statistics, math, re, json, urllib.request, urllib.parse, threading, time
+import urllib.error, zipfile, csv, io, decimal, os, hmac, datetime as dt, statistics, math, re, json, urllib.request, urllib.parse, threading, time
 from flask import Flask, request, jsonify, send_from_directory, Response, session, redirect
 app=Flask(__name__)
 import hashlib, secrets
@@ -124,6 +124,51 @@ def contracts():
         return jsonify(rows=rows,source='Kite instrument directory; contract metadata only, not live prices',retrieved=dt.datetime.now(IST).isoformat())
     except Exception:return jsonify(error='Contract directory unavailable. Enter listed expiry and strike manually from Kite.'),503
 
+def report_records(day):
+    key='report:'+day.isoformat()
+    with lock: cached=cache.get(key)
+    if cached and time.monotonic()-cached[0]<1800:
+        records=cached[1]
+    else:
+        name='BhavCopy_NSE_FO_0_0_0_'+day.strftime('%Y%m%d')+'_F_0000.csv'
+        url='https://nsearchives.nseindia.com/content/fo/'+name+'.zip'
+        req=urllib.request.Request(url,headers={'User-Agent':'NSE Personal Scanner'})
+        with urllib.request.urlopen(req,timeout=15) as f: raw=f.read(20000001)
+        if len(raw)>20000000:raise ValueError()
+        with zipfile.ZipFile(io.BytesIO(raw)) as z:
+            members=[x for x in z.infolist() if x.filename.lower().endswith('.csv')]
+            if len(members)!=1 or members[0].file_size>60000000:raise ValueError()
+            with z.open(members[0]) as stream:
+                records=list(csv.DictReader(io.TextIOWrapper(stream,encoding='utf-8-sig')))
+        with lock:
+            if len(cache)>=20:cache.clear()
+            cache[key]=(time.monotonic(),records)
+    return records
+
+def daily_contract(records, day, q, expiry, strike, side):
+    matches=[r for r in records if r.get('TckrSymb')==q and r.get('XpryDt')==expiry and r.get('OptnTp')==side and decimal.Decimal(r['StrkPric'])==strike]
+    if len(matches)!=1:raise ValueError('Contract missing or duplicate')
+    r=matches[0]
+    if r['TradDt']!=day.isoformat():raise ValueError('Report date mismatch')
+    o,h,l,c=[float(r[k]) for k in ('OpnPric','HghPric','LwPric','ClsPric')]
+    vol,oi=int(r['TtlTradgVol']),int(r['OpnIntrst'])
+    if not all(math.isfinite(x) and x>0 for x in (o,h,l,c)) or h<max(o,c) or l>min(o,c) or vol<=0 or oi<0:raise ValueError('Invalid or untraded contract')
+    return dict(source='NSE F&O UDiFF final bhavcopy — historical daily data, not live',timestamp=dt.datetime.combine(day,dt.time(15,30),IST).isoformat(),report_date=day.isoformat(),historical_daily=True,status='Historical daily report — live premium unavailable',signal='DATA UNAVAILABLE',close=c,open=o,support=l,resistance=h,volume=vol,open_interest=oi,entry=None,stop=None,targets=None)
+
+def previous_option(j):
+    q=j.get('symbol','').strip().upper()
+    q={'NIFTY 50':'NIFTY','BANK NIFTY':'BANKNIFTY','NIFTY BANK':'BANKNIFTY'}.get(q,q.removesuffix('.NS'))
+    today=dt.datetime.now(IST).date()
+    for offset in range(1,8):
+        day=today-dt.timedelta(days=offset)
+        if day.weekday()>=5:continue
+        try: records=report_records(day)
+        except urllib.error.HTTPError as e:
+            if e.code==404:continue
+            raise
+        return daily_contract(records,day,q,j['expiry'],decimal.Decimal(j['strike']),j['side'])
+    raise ValueError('No recent published report')
+
 @app.get('/daily-report')
 def daily_report():
     try:
@@ -134,24 +179,7 @@ def daily_report():
         day=dt.date.fromisoformat(request.args.get('date',''))
         today=dt.datetime.now(IST).date()
         if day>today or day<today-dt.timedelta(days=90):raise ValueError()
-        key='report:'+day.isoformat()
-        with lock: cached=cache.get(key)
-        if cached and time.monotonic()-cached[0]<1800:
-            records=cached[1]
-        else:
-            name='BhavCopy_NSE_FO_0_0_0_'+day.strftime('%Y%m%d')+'_F_0000.csv'
-            url='https://nsearchives.nseindia.com/content/fo/'+name+'.zip'
-            req=urllib.request.Request(url,headers={'User-Agent':'NSE Personal Scanner'})
-            with urllib.request.urlopen(req,timeout=15) as f: raw=f.read(20000001)
-            if len(raw)>20000000:raise ValueError()
-            with zipfile.ZipFile(io.BytesIO(raw)) as z:
-                members=[x for x in z.infolist() if x.filename.lower().endswith('.csv')]
-                if len(members)!=1 or members[0].file_size>60000000:raise ValueError()
-                with z.open(members[0]) as stream:
-                    records=list(csv.DictReader(io.TextIOWrapper(stream,encoding='utf-8-sig')))
-            with lock:
-                if len(cache)>=20:cache.clear()
-                cache[key]=(time.monotonic(),records)
+        records=report_records(day)
         sums={'CE':0,'PE':0}; volumes={'CE':0,'PE':0}; seen=set(); counts={'CE':0,'PE':0}
         for r in records:
             if r.get('TckrSymb')!=q or r.get('XpryDt')!=expiry or r.get('OptnTp') not in sums:continue
@@ -188,6 +216,8 @@ def chain():
 def automatic():
     try:
         label=contract(request.args)
+        if request.args.get('segment')=='Options':
+            result=previous_option(request.args); result['contract']=label; return jsonify(result)
         if request.args.get('segment','Equity')!='Equity':return jsonify(error='Automatic contract premiums unavailable. Enter actual contract OHLC in manual fallback; underlying prices are not substituted.',contract=label),503
         result=analyse(candles(symbol(label)),'Yahoo Finance unofficial free feed; not verified NSE live data'); result['contract']=label; return jsonify(result)
     except Exception:return jsonify(error='Automatic data unavailable or insufficient. Try manual fallback. No live signal.'),503
